@@ -6,6 +6,7 @@ from torch.utils.tensorboard import SummaryWriter
 from torch.utils.data import DataLoader, IterableDataset
 from transformers import GPT2Tokenizer
 from datasets import load_dataset
+from tqdm import tqdm
 
 # ----------------------
 # Config / Hyperparameters
@@ -20,13 +21,6 @@ NUM_EPOCHS = 2
 BUFFER_SIZE = 1000
 MAX_STEPS_PER_EPOCH = 2000
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-# ----------------------
-# Tokenizer
-# ----------------------
-tokenizer = GPT2Tokenizer.from_pretrained("gpt2")
-tokenizer.pad_token = tokenizer.eos_token
-VOCAB_SIZE = tokenizer.vocab_size
 
 
 # ----------------------
@@ -75,6 +69,165 @@ class StreamingTextDataset(IterableDataset):
 # ----------------------
 # Model
 # ----------------------
+class RotaryPositionalEmbeddings(nn.Module):
+    def __init__(self, dim, max_seq_len=2048):
+        super().__init__()
+        self.dim = dim
+        self.max_seq_len = max_seq_len
+
+        # Calculate inverse frequencies and register as a buffer
+        inv_freq = 1.0 / (10000 ** (torch.arange(0, dim, 2).float() / dim))
+        self.register_buffer("inv_freq", inv_freq)
+
+        # Pre-compute and cache the sinusoidal embeddings
+        self._set_cos_sin_cache(
+            seq_len=max_seq_len, device=self.inv_freq.device, dtype=torch.float32)
+
+    def _set_cos_sin_cache(self, seq_len, device, dtype):
+        t = torch.arange(seq_len, device=device, dtype=self.inv_freq.dtype)
+        freqs = torch.einsum("i,j->ij", t, self.inv_freq)
+        # Emulate complex numbers to be compatible with torch.view_as_real
+        emb = torch.cat((freqs, freqs), dim=-1)
+
+        # Pre-compute cosine and sine values and cache them
+        cos_cached = emb.cos()[None, :, None, :]
+        sin_cached = emb.sin()[None, :, None, :]
+        self.register_buffer(
+            "cos_cached", cos_cached.to(dtype), persistent=False)
+        self.register_buffer(
+            "sin_cached", sin_cached.to(dtype), persistent=False)
+
+    def forward(self, x, xpos=0):
+        # x: [batch_size, seq_len, num_heads, head_dim]
+        seq_len = x.shape[1]
+        head_dim = x.shape[-1]
+
+        # Ensure cache is large enough
+        if seq_len > self.max_seq_len:
+            self._set_cos_sin_cache(
+                seq_len=seq_len, device=x.device, dtype=x.dtype)
+            self.max_seq_len = seq_len
+
+        # Use the cached values, sliced to head_dim//2 for complex multiplication
+        cos = self.cos_cached[:, xpos:xpos+seq_len, ..., :head_dim//2]
+        sin = self.sin_cached[:, xpos:xpos+seq_len, ..., :head_dim//2]
+
+        # Apply the rotation using complex number logic
+        x_complex = torch.view_as_complex(
+            x.float().reshape(*x.shape[:-1], -1, 2))
+        cos_sin = torch.view_as_complex(torch.stack((cos, sin), dim=-1))
+
+        x_rotated = x_complex * cos_sin
+        x_out = torch.view_as_real(x_rotated).flatten(3).type_as(x)
+
+        return x_out
+
+
+class MLA(nn.Module):
+    def __init__(self, dim_embed, nhead, dim_compress):
+        super().__init__()
+        self.nhead = nhead
+        self.dim_head = dim_embed // nhead
+        self.dim_compress = dim_compress
+
+        # Layer norms
+        self.norm1 = nn.RMSNorm(dim_compress)
+        self.norm2 = nn.RMSNorm(dim_compress)
+        self.norm3 = nn.RMSNorm(dim_embed)
+
+        # Linear projections
+        self.w_d_kv = nn.Linear(dim_embed, dim_compress, bias=False)
+        self.w_u_k = nn.Linear(dim_compress, dim_embed, bias=False)
+        self.w_u_v = nn.Linear(dim_compress, dim_embed, bias=False)
+
+        self.w_d_q = nn.Linear(dim_embed, dim_compress, bias=False)
+        self.w_u_q = nn.Linear(dim_compress, dim_embed, bias=False)
+
+        # RoPE projections
+        self.w_kr = nn.Linear(dim_embed, dim_embed, bias=False)
+        self.w_qr = nn.Linear(dim_compress, dim_embed, bias=False)
+
+        # Initialize RoPE
+        self.rope = RotaryPositionalEmbeddings(self.dim_head)
+        self.w_o = nn.Linear(dim_embed, dim_embed, bias=False)
+
+        # Initialize absorbed weights as None
+        self.absorbed_w_q = None
+        self.absorbed_w_o = None
+
+    def compute_absorbed_weights(self):
+        """Compute and store the absorbed weights for inference."""
+        self.absorbed_w_q = F.linear(self.w_d_q.weight.T, self.w_u_q.weight)
+        self.absorbed_w_q = F.linear(self.absorbed_w_q, self.w_u_k.weight.T)
+        self.absorbed_w_o = F.linear(self.w_u_v.weight.T, self.w_o.weight)
+
+    def forward(self, h, kv_cache=None, kr_cache=None):
+        B, S, _ = h.shape
+
+        # Project input to query and key-value spaces
+        cq = self.w_d_q(h)
+        ckv = self.w_d_kv(h)
+
+        # Layer Norm
+        cq = self.norm1(cq)
+        ckv = self.norm2(ckv)
+
+        # Prepare RoPE inputs
+        qr = self.w_qr(cq)
+        kr = self.w_kr(h)
+
+        # Reshape for RoPE application to match expected format [b, s, n_h, h_d]
+        qr = qr.view(B, S, self.nhead, self.dim_head)
+        kr = kr.view(B, S, self.nhead, self.dim_head)
+
+        # Apply RoPE - input and output shapes are the same [b, s, n_h, h_d]
+        qr = self.rope(qr).view(B, S, -1)
+        kr = self.rope(kr).view(B, S, -1)
+
+        if self.training:
+            # Project to attention space
+            qc = self.w_u_q(cq)
+            kc = self.w_u_k(ckv)
+            v = self.w_u_v(ckv)
+
+            # Combine with RoPE
+            q = torch.cat([qc, qr], dim=-1)
+            k = torch.cat([kc, kr], dim=-1)
+
+            # Compute attention
+            o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            u = self.w_o(o)
+
+        else:
+            # Use pre-computed absorbed weights if available, otherwise compute them
+            if self.absorbed_w_q is None or self.absorbed_w_o is None:
+                self.compute_absorbed_weights()
+
+            absorbed_q = F.linear(h, self.absorbed_w_q.T)
+
+            if kv_cache is not None:
+                ckv = torch.cat([kv_cache, ckv], dim=1)
+
+            if kr_cache is not None:
+                kr = torch.cat([kr_cache, kr], dim=1)
+
+            # Compute attention scores
+            attn_scores = torch.matmul(absorbed_q, ckv.transpose(-2, -1))
+            attn_scores_rope = torch.matmul(qr, kr.transpose(-2, -1))
+
+            # Combine scores and compute attention weights
+            attn_weights = torch.softmax(
+                (attn_scores + attn_scores_rope)/((self.nhead + self.dim_head) ** 0.5), dim=-1)
+
+            # Compute output
+            o = torch.matmul(attn_weights, ckv)
+            u = F.linear(o, self.absorbed_w_o.T)
+
+        # Post-attention norm
+        u = self.norm3(u)
+        return u, ckv, kr
+
+
 class SwiGLU(nn.Module):
     def __init__(self, input_dim, hidden_dim, dropout=0.1):
         super().__init__()
@@ -96,14 +249,14 @@ class Transformer(nn.Module):
     def __init__(self, embed_dim, n_heads, dropout=0.1):
         super().__init__()
         self.norm1 = nn.RMSNorm(embed_dim)
-        self.attn = nn.MultiheadAttention(
-            embed_dim, n_heads, dropout=dropout, batch_first=True)
+        self.attn = MLA(embed_dim, n_heads, embed_dim // 4)
+
         self.norm2 = nn.RMSNorm(embed_dim)
         self.mlp = SwiGLU(embed_dim, 4 * embed_dim, dropout)
 
     def forward(self, x, attn_mask=None):
         x_norm1 = self.norm1(x)
-        attn_out, _ = self.attn(x_norm1, x_norm1, x_norm1, attn_mask=attn_mask)
+        attn_out, _, _ = self.attn(x_norm1)
         x = x + attn_out
 
         x_norm2 = self.norm2(x)
@@ -134,14 +287,14 @@ class Model(nn.Module):
         return self.head(x)
 
     @torch.no_grad()
-    def generate(self, prompt, tokenizer, max_new_tokens=100, seq_len=SEQ_LEN, k=20):
+    def generate(self, prompt, tokenizer, max_new_tokens=100, seq_len=SEQ_LEN):
         self.eval()
         context = tokenizer.encode(prompt, return_tensors="pt").to(DEVICE)
         for _ in range(max_new_tokens):
             input = context[:, -seq_len:]
             logits = self.forward(input)
             logits = logits[:, -1, :]
-            logits = self.top_k_logits(logits, k)
+            logits = self.top_k_logits(logits)
             probs = torch.softmax(logits, dim=-1)
             next_token = torch.multinomial(probs, num_samples=1)
             context = torch.cat((context, next_token), dim=1)
@@ -175,6 +328,10 @@ class Model(nn.Module):
 # ----------------------
 def train():
     print(f"Using device: {DEVICE}")
+    tokenizer = GPT2Tokenizer.from_pretrained("gpt2")
+    tokenizer.pad_token = tokenizer.eos_token
+    VOCAB_SIZE = tokenizer.vocab_size
+
     raw_dataset = load_dataset(
         'roneneldan/TinyStories',
         split='train',
@@ -203,7 +360,8 @@ def train():
     global_step = 0
     for epoch in range(NUM_EPOCHS):
         model.train()
-        for step, batch in enumerate(dataloader):
+        dataloader_tqdm = tqdm(enumerate(dataloader), total=MAX_STEPS_PER_EPOCH, desc=f"Epoch {epoch}")
+        for step, batch in dataloader_tqdm:
             x = batch['input_ids'][:, :-1]
             y = batch['input_ids'][:, 1:]
 
@@ -218,10 +376,7 @@ def train():
             perplexity = torch.exp(loss).item()
             writer.add_scalar('Perplexity/train', perplexity, global_step)
             global_step += 1
-
-            if step % 10 == 0:
-                print(
-                    f"Epoch {epoch} | Step {step} | Loss: {loss.item():.4f} | Perplexity: {perplexity:.2f}")
+            dataloader_tqdm.set_postfix({"loss": loss.item(), "perplexity": perplexity})
 
             if step >= MAX_STEPS_PER_EPOCH:
                 break
