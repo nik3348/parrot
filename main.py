@@ -43,7 +43,10 @@ class StreamingTextDataset(IterableDataset):
         joined_text = eos_token.join(buffer)
 
         encodings = self.tokenizer(
-            joined_text, add_special_tokens=False, return_tensors='pt')
+            joined_text,
+            add_special_tokens=False,
+            return_tensors='pt'
+        )
         input_ids = encodings['input_ids'].squeeze(0)
 
         total_len = (input_ids.shape[0] // self.seq_len) * self.seq_len
@@ -161,7 +164,7 @@ class MLA(nn.Module):
         self.absorbed_w_q = F.linear(self.absorbed_w_q, self.w_u_k.weight.T)
         self.absorbed_w_o = F.linear(self.w_u_v.weight.T, self.w_o.weight)
 
-    def forward(self, h, kv_cache=None, kr_cache=None):
+    def forward(self, h, kv_cache=None, kr_cache=None, attn_mask=None):
         B, S, _ = h.shape
 
         # Project input to query and key-value spaces
@@ -195,7 +198,7 @@ class MLA(nn.Module):
             k = torch.cat([kc, kr], dim=-1)
 
             # Compute attention
-            o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            o = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
             u = self.w_o(o)
 
         else:
@@ -256,7 +259,7 @@ class Transformer(nn.Module):
 
     def forward(self, x, attn_mask=None):
         x_norm1 = self.norm1(x)
-        attn_out, _, _ = self.attn(x_norm1)
+        attn_out, _, _ = self.attn(x_norm1, attn_mask=attn_mask)
         x = x + attn_out
 
         x_norm2 = self.norm2(x)
@@ -265,22 +268,28 @@ class Transformer(nn.Module):
 
 
 class Model(nn.Module):
-    def __init__(self, vocab_size, seq_len, embed_dim, n_heads, n_layers):
+    def __init__(self, vocab_size, embed_dim, n_heads, n_layers):
         super().__init__()
         self.token_embed = nn.Embedding(vocab_size, embed_dim)
-        self.pos_embed = nn.Parameter(torch.randn(1, seq_len, embed_dim))
         self.blocks = nn.ModuleList([
             Transformer(embed_dim, n_heads) for _ in range(n_layers)
         ])
         self.ln_f = nn.RMSNorm(embed_dim)
         self.head = nn.Linear(embed_dim, vocab_size, bias=False)
         self.head.weight = self.token_embed.weight  # weight tying
+        self.attn_mask_cache = {}  # Cache for square masks
+
+    def _get_mask(self, T, device):
+        if T not in self.attn_mask_cache:
+            mask = torch.nn.Transformer.generate_square_subsequent_mask(T)
+            self.attn_mask_cache[T] = mask
+        return self.attn_mask_cache[T].to(device)
 
     def forward(self, idx):
         T = idx.size(1)
-        x = self.token_embed(idx) + self.pos_embed[:, :T, :]
-        attn_mask = torch.nn.Transformer.generate_square_subsequent_mask(
-            T).to(x.device)
+        x = self.token_embed(idx)
+        attn_mask = self._get_mask(T, x.device)
+
         for block in self.blocks:
             x = block(x, attn_mask=attn_mask)
         x = self.ln_f(x)
@@ -349,7 +358,6 @@ def train():
 
     model = Model(
         VOCAB_SIZE,
-        SEQ_LEN,
         EMBED_DIM,
         N_HEADS,
         N_LAYERS
@@ -360,7 +368,8 @@ def train():
     global_step = 0
     for epoch in range(NUM_EPOCHS):
         model.train()
-        dataloader_tqdm = tqdm(enumerate(dataloader), total=MAX_STEPS_PER_EPOCH, desc=f"Epoch {epoch}")
+        dataloader_tqdm = tqdm(enumerate(dataloader),
+                               total=MAX_STEPS_PER_EPOCH, desc=f"Epoch {epoch}")
         for step, batch in dataloader_tqdm:
             x = batch['input_ids'][:, :-1]
             y = batch['input_ids'][:, 1:]
@@ -376,7 +385,8 @@ def train():
             perplexity = torch.exp(loss).item()
             writer.add_scalar('Perplexity/train', perplexity, global_step)
             global_step += 1
-            dataloader_tqdm.set_postfix({"loss": loss.item(), "perplexity": perplexity})
+            dataloader_tqdm.set_postfix(
+                {"loss": loss.item(), "perplexity": perplexity})
 
             if step >= MAX_STEPS_PER_EPOCH:
                 break
